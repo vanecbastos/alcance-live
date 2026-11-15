@@ -151,7 +151,8 @@ details summary{cursor:pointer;color:var(--muted);font-size:13px}
       <div class="actions" style="margin-top:6px">
         <button class="secondary" id="dlEn" disabled>Baixar áudio em inglês</button>
         <button class="secondary" id="dlOrig" disabled>Baixar áudio original</button>
-        <button class="secondary" id="dlTxt" disabled>Baixar texto (PT + EN)</button>
+        <button class="secondary" id="dlTxt" disabled>Baixar texto em PDF (PT + EN)</button>
+        <button class="secondary" id="dlTxtRaw" disabled>Texto simples (.txt)</button>
       </div>
       <p class="note">Os arquivos ficam só neste computador. <b>Baixe antes de fechar ou recarregar a página.</b> Use apenas com a autorização do pastor.</p>
     </section>
@@ -198,6 +199,7 @@ details summary{cursor:pointer;color:var(--muted);font-size:13px}
 <script src="names.js"></script>
 <script src="vendor/livekit-client.umd.js"></script>
 <script src="vendor/qrcode.js"></script>
+<script src="vendor/jspdf.umd.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const store = {
@@ -451,8 +453,8 @@ async function openSession(track, key){
   await s.pc.setRemoteDescription({ type:'answer', sdp: await r.text() });
   return s;
 }
-function addEn(d){ lastTextAt = performance.now(); fullEn = joinDelta2(fullEn, d); enText = joinDelta(enText, d); $('outText').textContent = window.AlcanceNames ? AlcanceNames.fixNames(enText) : enText; $('outText').scrollTop = 1e9; broadcast({ t:'d', k:'en', d }); }
-function addPt(d){ fullPt = joinDelta2(fullPt, d); ptText = joinDelta(ptText, d); $('srcText').textContent = ptText; $('srcText').scrollTop = 1e9; broadcast({ t:'d', k:'pt', d }); }
+function addEn(d){ lastTextAt = performance.now(); if (d) segs.push({ s: airSeconds(), k:'en', d }); fullEn = joinDelta2(fullEn, d); enText = joinDelta(enText, d); $('outText').textContent = window.AlcanceNames ? AlcanceNames.fixNames(enText) : enText; $('outText').scrollTop = 1e9; broadcast({ t:'d', k:'en', d }); }
+function addPt(d){ if (d) segs.push({ s: airSeconds(), k:'pt', d }); fullPt = joinDelta2(fullPt, d); ptText = joinDelta(ptText, d); $('srcText').textContent = ptText; $('srcText').scrollTop = 1e9; broadcast({ t:'d', k:'pt', d }); }
 // Mede localmente se a voz em inglês ainda está tocando (mais confiável que eventos do servidor).
 let playMeter = null;
 function startPlayMeter(stream){
@@ -538,7 +540,7 @@ function handleEvent(s, e){
   }
 }
 /* ---------- Gravação ---------- */
-let fullEn = '', fullPt = '', rec = null, recStartedAt = null;
+let fullEn = '', fullPt = '', rec = null, recStartedAt = null, segs = [];
 function joinDelta2(text, d){ return joinRaw(text + '', d); }
 function pickMime(){ for (const m of ['audio/mp4;codecs=mp4a.40.2', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/webm']) if (window.MediaRecorder && MediaRecorder.isTypeSupported(m)) return m; return ''; }
 function startRecording(){
@@ -549,8 +551,8 @@ function startRecording(){
   rec = { ac, dest, mime, enChunks: [], origChunks: [], enSrc: null, en: null, orig: null };
   try { rec.en = new MediaRecorder(dest.stream, mime ? { mimeType: mime } : undefined); rec.en.ondataavailable = e => { if (e.data.size) rec.en && rec.enChunks.push(e.data); }; rec.en.start(5000); } catch (e) { log('Gravação do inglês indisponível: ' + e.message); }
   if (originalTrack) { try { rec.orig = new MediaRecorder(new MediaStream([originalTrack]), mime ? { mimeType: mime } : undefined); rec.orig.ondataavailable = e => { if (e.data.size) rec.origChunks.push(e.data); }; rec.orig.start(5000); } catch (e) { log('Gravação do original indisponível: ' + e.message); } }
-  recStartedAt = new Date(); fullEn = ''; fullPt = '';
-  ['dlEn','dlOrig','dlTxt'].forEach(id => $(id).disabled = true);
+  recStartedAt = new Date(); fullEn = ''; fullPt = ''; segs = [];
+  ['dlEn','dlOrig','dlTxt','dlTxtRaw'].forEach(id => $(id).disabled = true);
   $('recState').textContent = 'Gravando…';
   if (translatedStream) recFeed(translatedStream);
 }
@@ -565,7 +567,7 @@ function stopRecording(){
   for (const m of [r.en, r.orig]) if (m && m.state !== 'inactive') try { m.stop(); } catch (e) {}
   setTimeout(() => {
     try { r.ac.close(); } catch (e) {}
-    $('dlEn').disabled = !r.enChunks.length; $('dlOrig').disabled = !r.origChunks.length; $('dlTxt').disabled = !(fullEn || fullPt);
+    $('dlEn').disabled = !r.enChunks.length; $('dlOrig').disabled = !r.origChunks.length; $('dlTxt').disabled = $('dlTxtRaw').disabled = !(fullEn || fullPt);
     const mins = recStartedAt ? Math.round((Date.now() - recStartedAt) / 60000) : 0;
     $('recState').textContent = 'Gravação pronta (' + mins + ' min). Baixe os arquivos abaixo.';
   }, 800);
@@ -575,13 +577,57 @@ function saveBlob(name, blob){ const a = document.createElement('a'); a.href = U
 function ext(){ return rec && rec.mime.includes('mp4') ? 'm4a' : 'webm'; }
 $('dlEn').onclick = () => rec && saveBlob('alcance-' + stamp() + '-ingles.' + ext(), new Blob(rec.enChunks, { type: rec.mime || 'audio/webm' }));
 $('dlOrig').onclick = () => rec && saveBlob('alcance-' + stamp() + '-original.' + ext(), new Blob(rec.origChunks, { type: rec.mime || 'audio/webm' }));
-$('dlTxt').onclick = () => {
+$('dlTxtRaw').onclick = () => {
   const d = recStartedAt || new Date();
   const txt = ['ALCANCE MYRTLE BEACH — ' + d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', { hour:'2-digit', minute:'2-digit' }),
     'Tradução automática por IA. Pode conter erros.', '',
     '=== ENGLISH (AI translation) ===', (window.AlcanceNames ? AlcanceNames.fixNames(fullEn) : fullEn).trim(), '',
     '=== PORTUGUÊS (original) ===', fullPt.trim(), ''].join('\n');
   saveBlob('alcance-' + stamp() + '-texto.txt', new Blob([txt], { type:'text/plain;charset=utf-8' }));
+};
+
+// Blocos de ~1 minuto, sempre fechando no fim de uma frase em português; o inglês chega uns segundos depois.
+function buildBlocks(){
+  const fix = t => window.AlcanceNames ? AlcanceNames.fixNames(t) : t;
+  const ends = []; let start = 0, pt = '';
+  for (const g of segs) if (g.k === 'pt') { pt = joinRaw(pt, g.d); if (g.s - start >= 55 && /[.!?…]["”’)]?\s*$/.test(pt)) { ends.push(g.s + 0.5); start = g.s + 0.5; pt = ''; } }
+  const blocks = [{ s: 0, pt: '', en: '' }]; for (const e of ends) blocks.push({ s: e, pt: '', en: '' });
+  const find = t => { let i = 0; while (i + 1 < blocks.length && blocks[i + 1].s <= t) i++; return blocks[i]; };
+  for (const g of segs) { const b = find(g.k === 'en' ? Math.max(0, g.s - 4) : g.s); b[g.k] = joinRaw(b[g.k], g.d); }
+  return blocks.map(b => ({ s: b.s, pt: b.pt.trim(), en: fix(b.en).trim() })).filter(b => b.pt || b.en);
+}
+function mmss(sec){ sec = Math.floor(sec); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), x = sec % 60; return (h ? h + ':' + String(m).padStart(2,'0') : m) + ':' + String(x).padStart(2,'0'); }
+$('dlTxt').onclick = () => {
+  if (!window.jspdf) { setStatus('Não consegui carregar o gerador de PDF. Use "Texto simples (.txt)".', true); return; }
+  const d = recStartedAt || new Date();
+  const doc = new jspdf.jsPDF({ unit:'pt', format:'a4' });
+  const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight(), M = 54, TW = W - 2 * M;
+  const RED = [178, 34, 34], INK = [30, 30, 30], GRAY = [120, 120, 120];
+  const clean = t => t.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, '-').replace(/…/g, '...');
+  let y = M;
+  const need = h => { if (y + h > H - M) { doc.addPage(); y = M; } };
+  const para = (text, color, size, style) => {
+    doc.setFont('helvetica', style || 'normal'); doc.setFontSize(size); doc.setTextColor(...color);
+    for (const line of doc.splitTextToSize(clean(text), TW)) { need(size * 1.4); doc.text(line, M, y); y += size * 1.4; }
+  };
+  para('ALCANCE MYRTLE BEACH', INK, 16, 'bold');
+  para('Culto de ' + d.toLocaleDateString('pt-BR') + ' às ' + d.toLocaleTimeString('pt-BR', { hour:'2-digit', minute:'2-digit' }), GRAY, 10);
+  para('Tradução automática por IA. Pode conter erros.', GRAY, 10, 'italic');
+  y += 4; doc.setFont('helvetica', 'normal'); doc.setFontSize(10);
+  doc.setTextColor(...INK); doc.text('Português (original)', M, y); const w1 = doc.getTextWidth('Português (original)   ');
+  doc.setTextColor(...RED); doc.text('English (AI translation)', M + w1, y); y += 10;
+  doc.setDrawColor(200); doc.line(M, y, W - M, y); y += 20;
+  const blocks = buildBlocks();
+  if (!blocks.length) blocks.push({ s: 0, pt: fullPt.trim(), en: (window.AlcanceNames ? AlcanceNames.fixNames(fullEn) : fullEn).trim() });
+  for (const b of blocks) {
+    need(60); para(mmss(b.s), GRAY, 9, 'bold'); y += 2;
+    if (b.pt) para(b.pt, INK, 11);
+    if (b.en) { y += 4; para(b.en, RED, 11); }
+    y += 14;
+  }
+  const n = doc.getNumberOfPages();
+  for (let i = 1; i <= n; i++) { doc.setPage(i); doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(...GRAY); doc.text('Alcance Live Translate · ' + i + ' / ' + n, W / 2, H - 28, { align:'center' }); }
+  doc.save('alcance-' + stamp() + '-texto.pdf');
 };
 
 /* ---------- Motor C: texto do Motor A lido por uma voz fixa (OpenAI TTS) ---------- */
@@ -612,9 +658,12 @@ function ttsSay(text){
       try {
         // Estável: tts-1 (mesmo timbre em todas as frases). Expressiva: gpt-4o-mini-tts (mais emoção, timbre varia).
         const stable = $('ttsStyle').value !== 'expressive';
-        const body = stable ? { model:'tts-1', voice: t.voice, input: text, response_format:'wav', speed: 1.05 }
+        // Atrasada? Fala mais rápido pela própria API, que mantém o tom (acelerar o áudio deixava a voz mais fina).
+        const backlog = Math.max(0, t.next - t.ac.currentTime);
+        const speed = backlog > 8 ? 1.18 : backlog > 4 ? 1.1 : 1.03;
+        const body = stable ? { model:'tts-1', voice: t.voice, input: text, response_format:'wav', speed }
           : { model:'gpt-4o-mini-tts', voice: t.voice, input: text, response_format:'wav',
-              instructions:'You are the voice of a live church interpreter. Keep exactly the same voice, pitch and timbre in every sentence, as one single person. Speak clearly at a steady, slightly brisk pace, with gentle warmth. Do not act or change character.' };
+              instructions:'You are the voice of a live church interpreter. Keep exactly the same voice, pitch and timbre in every sentence, as one single person. Speak clearly at a steady, slightly brisk pace, with gentle warmth. Do not act or change character.' + (backlog > 4 ? ' Speak a little faster.' : '') };
         const r = await fetch('https://api.openai.com/v1/audio/speech', { method:'POST', headers:{ Authorization:`Bearer ${key}`, 'Content-Type':'application/json' }, body: JSON.stringify(body) });
         if (!r.ok) { const body = (await r.text()).slice(0, 160); t.lastErr = 'erro ' + r.status + (r.status === 401 ? ' (chave)' : r.status === 403 ? ' (permissão da chave)' : r.status === 429 ? ' (limite ou crédito)' : ''); log('Voz fixa (C) recusada (' + r.status + '): ' + body); if (r.status === 400 && t.voice !== 'nova') { t.voice = 'nova'; continue; } return null; }
         ttsCost += stable ? text.length * 15e-6 : text.length * 0.6e-6 + (text.split(/\s+/).length / 2.5) * 50 * 12e-6;
@@ -627,11 +676,9 @@ function ttsSay(text){
     const buf = await audioP; if (tts !== t) return;
     if (!buf) { ttsFailed(t); return; } t.fails = 0;
     const src = t.ac.createBufferSource(); src.buffer = buf;
-    const backlog = Math.max(0, t.next - t.ac.currentTime);
-    src.playbackRate.value = backlog > 8 ? 1.15 : backlog > 4 ? 1.07 : 1;
     src.connect(t.dest);
     const at = Math.max(t.ac.currentTime + 0.05, t.next);
-    src.start(at); t.next = at + buf.duration / src.playbackRate.value;
+    src.start(at); t.next = at + buf.duration;
   });
 }
 
