@@ -110,6 +110,13 @@ details summary{cursor:pointer;color:var(--muted);font-size:13px}
           <option value="stable">Estável: soa sempre como a mesma pessoa (recomendado)</option>
           <option value="expressive">Expressiva: mais emoção, mas o timbre pode variar entre frases</option>
         </select>
+        <label for="ttsSpeed" style="margin-top:8px;display:block">Velocidade da voz (pode mudar no ar)</label>
+        <select id="ttsSpeed" style="width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit">
+          <option value="1.05">Normal</option>
+          <option value="1.15" selected>Rápida (recomendada)</option>
+          <option value="1.25">Mais rápida</option>
+          <option value="1.35">Bem rápida</option>
+        </select>
       </div>
       <div id="voiceRow">
         <label for="voiceSel">Voz fixa</label>
@@ -254,6 +261,8 @@ function syncEngine(){ $('voiceRow').hidden = engineMode() !== 'B'; $('ttsRow').
 if (store.get('voice')) $('voiceSel').value = store.get('voice');
 if (store.get('tts')) $('ttsVoice').value = store.get('tts');
 if (store.get('ttsStyle')) $('ttsStyle').value = store.get('ttsStyle');
+if (store.get('ttsSpeed')) $('ttsSpeed').value = store.get('ttsSpeed');
+$('ttsSpeed').onchange = () => { store.set('ttsSpeed', $('ttsSpeed').value); if (tts) setStatus('Velocidade trocada. A próxima frase já sai assim.'); };
 $('ttsStyle').onchange = () => { store.set('ttsStyle', $('ttsStyle').value); if (tts) { setStatus('Estilo trocado. A próxima frase já sai assim.'); log('Estilo da voz (C): ' + $('ttsStyle').value); } };
 // Trocas com a transmissão no ar: aplicadas sem encerrar (ouvintes, texto e gravação continuam).
 document.querySelectorAll('input[name=engine]').forEach(r => r.onchange = () => {
@@ -666,7 +675,7 @@ function ttsSay(text){
         const stable = $('ttsStyle').value !== 'expressive';
         // Atrasada? Fala mais rápido pela própria API, que mantém o tom (acelerar o áudio deixava a voz mais fina).
         const backlog = Math.max(0, t.next - t.ac.currentTime);
-        const speed = backlog > 8 ? 1.18 : backlog > 4 ? 1.1 : 1.03;
+        const base = +$('ttsSpeed').value || 1.15, speed = Math.min(1.6, base + (backlog > 8 ? 0.2 : backlog > 4 ? 0.1 : 0));
         const body = stable ? { model:'tts-1', voice: t.voice, input: text, response_format:'wav', speed }
           : { model:'gpt-4o-mini-tts', voice: t.voice, input: text, response_format:'wav',
               instructions:'You are the voice of a live church interpreter. Keep exactly the same voice, pitch and timbre in every sentence, as one single person. Speak clearly at a steady, slightly brisk pace, with gentle warmth. Do not act or change character.' + (backlog > 4 ? ' Speak a little faster.' : '') };
