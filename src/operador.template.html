@@ -108,8 +108,10 @@ details summary{cursor:pointer;color:var(--muted);font-size:13px}
         <label for="ttsStyle" style="margin-top:8px;display:block">Estilo da voz</label>
         <select id="ttsStyle" style="width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit">
           <option value="stable">Estável: soa sempre como a mesma pessoa (recomendado)</option>
+          <option value="guided">Expressiva guiada: segue a intensidade do pregador (em teste)</option>
           <option value="expressive">Expressiva: mais emoção, mas o timbre pode variar entre frases</option>
         </select>
+        <p class="note" id="moodNote" hidden></p>
         <label for="ttsSpeed" style="margin-top:8px;display:block">Velocidade da voz (pode mudar no ar)</label>
         <select id="ttsSpeed" style="width:100%;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:inherit">
           <option value="1.05">Normal</option>
@@ -161,7 +163,9 @@ details summary{cursor:pointer;color:var(--muted);font-size:13px}
         <button class="secondary" id="dlTxt" disabled>Baixar texto em PDF (PT + EN)</button>
         <button class="secondary" id="dlTxtRaw" disabled>Texto simples (.txt)</button>
       </div>
-      <p class="note">Os arquivos ficam só neste computador. <b>Baixe antes de fechar ou recarregar a página.</b> Use apenas com a autorização do pastor.</p>
+      <p class="note">Tudo também fica <b>salvo neste computador por 2 dias</b>, mesmo se a página for fechada ou recarregada. Use apenas com a autorização do pastor.</p>
+      <h3 style="margin:14px 0 6px;font-size:15px">Cultos salvos neste computador (2 dias)</h3>
+      <div id="savedList" class="note">Carregando…</div>
     </section>
 
     <section class="card">
@@ -557,10 +561,11 @@ function startRecording(){
   const mime = pickMime();
   const ac = new (window.AudioContext || window.webkitAudioContext)();
   const dest = ac.createMediaStreamDestination();
-  rec = { ac, dest, mime, enChunks: [], origChunks: [], enSrc: null, en: null, orig: null };
-  try { rec.en = new MediaRecorder(dest.stream, mime ? { mimeType: mime } : undefined); rec.en.ondataavailable = e => { if (e.data.size) rec.en && rec.enChunks.push(e.data); }; rec.en.start(5000); } catch (e) { log('Gravação do inglês indisponível: ' + e.message); }
-  if (originalTrack) { try { rec.orig = new MediaRecorder(new MediaStream([originalTrack]), mime ? { mimeType: mime } : undefined); rec.orig.ondataavailable = e => { if (e.data.size) rec.origChunks.push(e.data); }; rec.orig.start(5000); } catch (e) { log('Gravação do original indisponível: ' + e.message); } }
+  const r = rec = { ac, dest, mime, sid: Date.now(), enChunks: [], origChunks: [], enSrc: null, en: null, orig: null };
+  try { rec.en = new MediaRecorder(dest.stream, mime ? { mimeType: mime } : undefined); rec.en.ondataavailable = e => { if (e.data.size) { r.enChunks.push(e.data); saveChunk(r.sid, 'en', e.data); } }; rec.en.start(5000); } catch (e) { log('Gravação do inglês indisponível: ' + e.message); }
+  if (originalTrack) { try { rec.orig = new MediaRecorder(new MediaStream([originalTrack]), mime ? { mimeType: mime } : undefined); rec.orig.ondataavailable = e => { if (e.data.size) { r.origChunks.push(e.data); saveChunk(r.sid, 'orig', e.data); } }; rec.orig.start(5000); } catch (e) { log('Gravação do original indisponível: ' + e.message); } }
   recStartedAt = new Date(); fullEn = ''; fullPt = ''; segs = [];
+  saveMeta(); rec.metaTimer = setInterval(saveMeta, 20000);
   ['dlEn','dlOrig','dlTxt','dlTxtRaw'].forEach(id => $(id).disabled = true);
   $('recState').textContent = 'Gravando…';
   if (translatedStream) recFeed(translatedStream);
@@ -573,15 +578,17 @@ function recFeed(stream){
 function stopRecording(){
   if (!rec) return;
   const r = rec;
+  clearInterval(r.metaTimer);
   for (const m of [r.en, r.orig]) if (m && m.state !== 'inactive') try { m.stop(); } catch (e) {}
   setTimeout(() => {
+    saveMeta().then(renderSaved);
     try { r.ac.close(); } catch (e) {}
     $('dlEn').disabled = !r.enChunks.length; $('dlOrig').disabled = !r.origChunks.length; $('dlTxt').disabled = $('dlTxtRaw').disabled = !(fullEn || fullPt);
     const mins = recStartedAt ? Math.round((Date.now() - recStartedAt) / 60000) : 0;
     $('recState').textContent = 'Gravação pronta (' + mins + ' min). Baixe os arquivos abaixo.';
   }, 800);
 }
-function stamp(){ const d = recStartedAt || new Date(); return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0'); }
+function stamp(d){ d = d || recStartedAt || new Date(); return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0'); }
 function saveBlob(name, blob){ const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); }
 function ext(){ return rec && rec.mime.includes('mp4') ? 'm4a' : 'webm'; }
 $('dlEn').onclick = () => rec && saveBlob('alcance-' + stamp() + '-ingles.' + ext(), new Blob(rec.enChunks, { type: rec.mime || 'audio/webm' }));
@@ -596,7 +603,7 @@ $('dlTxtRaw').onclick = () => {
 };
 
 // Blocos de ~1 minuto, sempre fechando no fim de uma frase em português; o inglês chega uns segundos depois.
-function buildBlocks(){
+function buildBlocks(segs){
   const fix = t => window.AlcanceNames ? AlcanceNames.fixNames(t) : t;
   const ends = []; let start = 0, pt = '';
   for (const g of segs) if (g.k === 'pt') { pt = joinRaw(pt, g.d); if (g.s - start >= 55 && /[.!?…]["”’)]?\s*$/.test(pt)) { ends.push(g.s + 0.5); start = g.s + 0.5; pt = ''; } }
@@ -606,9 +613,9 @@ function buildBlocks(){
   return blocks.map(b => ({ s: b.s, pt: b.pt.trim(), en: fix(b.en).trim() })).filter(b => b.pt || b.en);
 }
 function mmss(sec){ sec = Math.floor(sec); const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), x = sec % 60; return (h ? h + ':' + String(m).padStart(2,'0') : m) + ':' + String(x).padStart(2,'0'); }
-$('dlTxt').onclick = () => {
+$('dlTxt').onclick = () => makePdf(segs, recStartedAt || new Date(), fullPt, fullEn);
+function makePdf(segs, d, fullPt, fullEn){
   if (!window.jspdf) { setStatus('Não consegui carregar o gerador de PDF. Use "Texto simples (.txt)".', true); return; }
-  const d = recStartedAt || new Date();
   const doc = new jspdf.jsPDF({ unit:'pt', format:'a4' });
   const W = doc.internal.pageSize.getWidth(), H = doc.internal.pageSize.getHeight(), M = 54, TW = W - 2 * M;
   const RED = [178, 34, 34], INK = [30, 30, 30], GRAY = [120, 120, 120];
@@ -626,7 +633,7 @@ $('dlTxt').onclick = () => {
   doc.setTextColor(...INK); doc.text('Português (original)', M, y); const w1 = doc.getTextWidth('Português (original)   ');
   doc.setTextColor(...RED); doc.text('English (AI translation)', M + w1, y); y += 10;
   doc.setDrawColor(200); doc.line(M, y, W - M, y); y += 20;
-  const blocks = buildBlocks();
+  const blocks = buildBlocks(segs || []);
   if (!blocks.length) blocks.push({ s: 0, pt: fullPt.trim(), en: (window.AlcanceNames ? AlcanceNames.fixNames(fullEn) : fullEn).trim() });
   for (const b of blocks) {
     need(60); para(mmss(b.s), GRAY, 9, 'bold'); y += 2;
@@ -636,8 +643,84 @@ $('dlTxt').onclick = () => {
   }
   const n = doc.getNumberOfPages();
   for (let i = 1; i <= n; i++) { doc.setPage(i); doc.setFont('helvetica', 'normal'); doc.setFontSize(8); doc.setTextColor(...GRAY); doc.text('Alcance Live Translate · ' + i + ' / ' + n, W / 2, H - 28, { align:'center' }); }
-  doc.save('alcance-' + stamp() + '-texto.pdf');
-};
+  doc.save('alcance-' + stamp(d) + '-texto.pdf');
+}
+
+/* ---------- Cultos salvos neste computador (IndexedDB, 2 dias) ---------- */
+const KEEP_MS = 2 * 24 * 3600 * 1000;
+let idbP = null;
+function idb(){
+  return idbP || (idbP = new Promise((res, rej) => {
+    const q = indexedDB.open('alcance-rec', 1);
+    q.onupgradeneeded = () => { const db = q.result; db.createObjectStore('sessions', { keyPath:'id' }); db.createObjectStore('chunks', { autoIncrement:true }).createIndex('sid', 'sid'); };
+    q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+  }));
+}
+function idbDo(name, mode, fn){
+  return idb().then(db => new Promise((res, rej) => {
+    const tx = db.transaction(name, mode), req = fn(tx.objectStore(name));
+    tx.oncomplete = () => res(req && 'result' in req ? req.result : undefined); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error);
+  }));
+}
+let saveWarned = false;
+function saveFail(e){ if (!saveWarned) { saveWarned = true; log('Salvamento local indisponível: ' + (e && e.message)); } }
+function saveChunk(sid, kind, blob){ idbDo('chunks', 'readwrite', s => s.add({ sid, kind, blob })).catch(saveFail); }
+function saveMeta(){
+  if (!rec || !rec.sid || !recStartedAt) return Promise.resolve();
+  return idbDo('sessions', 'readwrite', s => s.put({ id: rec.sid, startedAt: recStartedAt.getTime(), mime: rec.mime, segs, fullPt, fullEn, updated: Date.now() })).catch(saveFail);
+}
+async function purgeOld(){
+  const all = await idbDo('sessions', 'readonly', s => s.getAll());
+  for (const x of all) if (Date.now() - x.startedAt > KEEP_MS) {
+    await idbDo('chunks', 'readwrite', s => { const c = s.index('sid').openKeyCursor(IDBKeyRange.only(x.id)); c.onsuccess = () => { const k = c.result; if (k) { s.delete(k.primaryKey); k.continue(); } }; });
+    await idbDo('sessions', 'readwrite', s => s.delete(x.id));
+  }
+}
+async function dlSaved(x, kind){
+  const rows = await idbDo('chunks', 'readonly', s => s.index('sid').getAll(x.id));
+  const blobs = rows.filter(r => r.kind === kind).map(r => r.blob);
+  if (!blobs.length) return setStatus('Esse áudio não foi salvo neste culto.', true);
+  saveBlob('alcance-' + stamp(new Date(x.startedAt)) + '-' + (kind === 'en' ? 'ingles' : 'original') + '.' + (x.mime && x.mime.includes('mp4') ? 'm4a' : 'webm'), new Blob(blobs, { type: x.mime || 'audio/webm' }));
+}
+async function renderSaved(){
+  const el = $('savedList');
+  try {
+    const list = (await idbDo('sessions', 'readonly', s => s.getAll())).sort((a, b) => b.startedAt - a.startedAt);
+    el.textContent = '';
+    if (!list.length) { el.textContent = 'Nenhum culto salvo ainda.'; return; }
+    for (const x of list) {
+      const d = new Date(x.startedAt), row = document.createElement('div');
+      row.style.cssText = 'display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0';
+      const label = document.createElement('span'); label.style.cssText = 'min-width:150px;color:var(--ink)';
+      label.textContent = d.toLocaleDateString('pt-BR') + ' ' + d.toLocaleTimeString('pt-BR', { hour:'2-digit', minute:'2-digit' }) + ' · ' + Math.max(1, Math.round(((x.updated || x.startedAt) - x.startedAt) / 60000)) + ' min';
+      row.append(label);
+      for (const [txt, fn] of [['Inglês', () => dlSaved(x, 'en')], ['Original', () => dlSaved(x, 'orig')], ['PDF', () => makePdf(x.segs || [], d, x.fullPt || '', x.fullEn || '')]]) {
+        const b = document.createElement('button'); b.className = 'secondary'; b.type = 'button'; b.textContent = txt; b.onclick = fn; row.append(b);
+      }
+      el.append(row);
+    }
+  } catch (e) { el.textContent = 'Não foi possível abrir os cultos salvos (' + (e && e.message) + ').'; }
+}
+purgeOld().catch(saveFail).then(renderSaved);
+
+/* ---------- Tom do pregador (para a voz "Expressiva guiada") ---------- */
+// Compara a intensidade da voz do pregador nos últimos segundos com a média dele no culto.
+let srcLevels = [];
+function preacherMood(text){
+  const now = performance.now();
+  const voiced = srcLevels.filter(x => x.r > 0.004);
+  const base = voiced.slice(-3000).map(x => x.r).sort((a, b) => a - b);
+  const median = base.length ? base[Math.floor(base.length / 2)] : 0;
+  const recent = voiced.filter(x => x.t > now - 9000 && x.t < now - 1500).map(x => x.r);
+  const ratio = median && recent.length > 10 && base.length > 150 ? recent.reduce((a, b) => a + b, 0) / recent.length / median : 1;
+  const bang = /!/.test(text);
+  const prayer = /\b(we pray|let us pray|Father|Holy Spirit|in Jesus'? name|Amen|thank You, (Lord|Jesus|God))\b/i.test(text);
+  if (ratio > 1.45 || (ratio > 1.2 && bang)) return { label:'intenso', how:'passionate and fervent, with strong energy and emphasis, like the high point of a sermon' };
+  if (ratio > 1.15 || bang) return { label:'animado', how:'energetic and full of conviction, with warmth' };
+  if (prayer) return { label:'oração', how:'reverent and heartfelt, like someone praying' };
+  if (ratio < 0.7) return { label:'calmo', how:'soft, calm and intimate, gentle and tender' };
+  return { label:'normal', how:'warm, engaged and natural' };
+}
 
 /* ---------- Motor C: texto do Motor A lido por uma voz fixa (OpenAI TTS) ---------- */
 let tts = null, ttsCost = 0;
@@ -672,13 +755,17 @@ function ttsSay(text){
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         // Estável: tts-1 (mesmo timbre em todas as frases). Expressiva: gpt-4o-mini-tts (mais emoção, timbre varia).
-        const stable = $('ttsStyle').value !== 'expressive';
+        const style = $('ttsStyle').value, stable = style === 'stable';
+        const mood = style === 'guided' ? preacherMood(text) : null;
+        if (mood) { $('moodNote').hidden = false; $('moodNote').textContent = 'Tom do pregador agora: ' + mood.label; }
         // Atrasada? Fala mais rápido pela própria API, que mantém o tom (acelerar o áudio deixava a voz mais fina).
         const backlog = Math.max(0, t.next - t.ac.currentTime);
         const base = +$('ttsSpeed').value || 1.15, speed = Math.min(1.6, base + (backlog > 8 ? 0.2 : backlog > 4 ? 0.1 : 0));
         const body = stable ? { model:'tts-1', voice: t.voice, input: text, response_format:'wav', speed }
           : { model:'gpt-4o-mini-tts', voice: t.voice, input: text, response_format:'wav',
-              instructions:'You are the voice of a live church interpreter. Keep exactly the same voice, pitch and timbre in every sentence, as one single person. Speak clearly at a steady, slightly brisk pace, with gentle warmth. Do not act or change character.' + (backlog > 4 ? ' Speak a little faster.' : '') };
+              instructions: mood
+                ? 'You are the voice of a live church interpreter, always the very same single person: keep the same voice, pitch range and timbre in every sentence. For this sentence, follow the preacher: speak ' + mood.how + '. Keep a brisk, fluent pace.' + (backlog > 4 ? ' Speak faster than usual.' : '')
+                : 'You are the voice of a live church interpreter. Keep exactly the same voice, pitch and timbre in every sentence, as one single person. Speak clearly at a steady, slightly brisk pace, with gentle warmth. Do not act or change character.' + (backlog > 4 ? ' Speak a little faster.' : '') };
         const r = await fetch('https://api.openai.com/v1/audio/speech', { method:'POST', headers:{ Authorization:`Bearer ${key}`, 'Content-Type':'application/json' }, body: JSON.stringify(body) });
         if (!r.ok) { const body = (await r.text()).slice(0, 160); t.lastErr = 'erro ' + r.status + (r.status === 401 ? ' (chave)' : r.status === 403 ? ' (permissão da chave)' : r.status === 429 ? ' (limite ou crédito)' : ''); log('Voz fixa (C) recusada (' + r.status + '): ' + body); if (r.status === 400 && t.voice !== 'nova') { t.voice = 'nova'; continue; } return null; }
         ttsCost += stable ? text.length * 15e-6 : text.length * 0.6e-6 + (text.split(/\s+/).length / 2.5) * 50 * 12e-6;
@@ -744,7 +831,7 @@ async function getSource(){
   meterAn = ctx.createAnalyser(); meterAn.fftSize = 1024;
   const buf = new Float32Array(meterAn.fftSize);
   clearInterval(meterTick);
-  meterTick = setInterval(() => { if (!meterAn) return; meterAn.getFloatTimeDomainData(buf); let s2 = 0; for (const v of buf) s2 += v*v; const rms = Math.sqrt(s2 / buf.length); $('meter').style.width = Math.min(100, rms * 400) + '%'; }, 100);
+  meterTick = setInterval(() => { if (!meterAn) return; meterAn.getFloatTimeDomainData(buf); let s2 = 0; for (const v of buf) s2 += v*v; const rms = Math.sqrt(s2 / buf.length); $('meter').style.width = Math.min(100, rms * 400) + '%'; srcLevels.push({ t: performance.now(), r: rms }); if (srcLevels.length > 4000) srcLevels.splice(0, 1000); }, 100);
   if (srcMode() === 'tab') {
     srcStream = await navigator.mediaDevices.getDisplayMedia({ video:true, audio:{ suppressLocalAudioPlayback:true, echoCancellation:false, noiseSuppression:false, autoGainControl:false }, selfBrowserSurface:'exclude', systemAudio:'exclude' });
     const at = srcStream.getAudioTracks()[0];
