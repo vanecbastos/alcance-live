@@ -1,0 +1,28 @@
+# Reconstrói index.html e operador.html sempre que alguém altera src/, assets/ ou build.py
+# (inclusive pelo site do GitHub), e confere se glossario.json continua válido.
+name: Montar páginas
+on:
+  push:
+    branches: [main]
+    paths: ['src/**', 'assets/**', 'build.py', 'glossario.json']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Conferir glossario.json
+        run: python3 -c "import json; g = json.load(open('glossario.json', encoding='utf-8')); assert isinstance(g.get('nomes'), list), 'falta a lista nomes'; print('glossario.json OK:', len(g['nomes']), 'nomes')"
+      - name: Montar páginas
+        run: python3 build.py
+      - name: Publicar o resultado
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html operador.html
+          git diff --cached --quiet || (git commit -m "Montar páginas a partir de src/" && git push)
