@@ -761,7 +761,11 @@ function ttsFeed(d){
 function ttsSay(text){
   text = (window.AlcanceNames ? AlcanceNames.fixNames(text) : text).trim(); if (!text || !tts) return;
   const t = tts, key = store.get('key'); t.inflight = (t.inflight || 0) + 1;
-  const audioP = (async () => {
+  // A voz chega em pedaços (PCM 24 kHz) e começa a tocar enquanto ainda está sendo gerada.
+  const item = { chunks: [], done: false, ok: false, wake: null };
+  const nudge = () => { const w = item.wake; item.wake = null; if (w) w(); };
+  const toFloat = bytes => { const n = bytes.length >> 1, dv = new DataView(bytes.buffer, bytes.byteOffset, n * 2), f = new Float32Array(n); for (let i = 0; i < n; i++) f[i] = dv.getInt16(i * 2, true) / 32768; return f; };
+  (async () => {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         // Estável: tts-1 (mesmo timbre em todas as frases). Expressiva: gpt-4o-mini-tts (mais emoção, timbre varia).
@@ -771,26 +775,47 @@ function ttsSay(text){
         // Atrasada? Fala mais rápido pela própria API, que mantém o tom (acelerar o áudio deixava a voz mais fina).
         const backlog = Math.max(0, t.next - t.ac.currentTime);
         const base = +$('ttsSpeed').value || 1.15, speed = Math.min(1.6, base + (backlog > 8 ? 0.2 : backlog > 4 ? 0.1 : 0));
-        const body = stable ? { model:'tts-1', voice: t.voice, input: text, response_format:'wav', speed }
-          : { model:'gpt-4o-mini-tts', voice: t.voice, input: text, response_format:'wav',
+        const body = stable ? { model:'tts-1', voice: t.voice, input: text, response_format:'pcm', speed }
+          : { model:'gpt-4o-mini-tts', voice: t.voice, input: text, response_format:'pcm',
               instructions: mood
                 ? 'You are the voice of a live church interpreter, always the very same single person: keep the same voice, pitch range and timbre in every sentence. For this sentence, follow the preacher: speak ' + mood.how + '. Keep a brisk, fluent pace.' + (backlog > 4 ? ' Speak faster than usual.' : '')
                 : 'You are the voice of a live church interpreter. Keep exactly the same voice, pitch and timbre in every sentence, as one single person. Speak clearly at a steady, slightly brisk pace, with gentle warmth. Do not act or change character.' + (backlog > 4 ? ' Speak a little faster.' : '') };
         const r = await fetch('https://api.openai.com/v1/audio/speech', { method:'POST', headers:{ Authorization:`Bearer ${key}`, 'Content-Type':'application/json' }, body: JSON.stringify(body) });
-        if (!r.ok) { const body = (await r.text()).slice(0, 160); t.lastErr = 'erro ' + r.status + (r.status === 401 ? ' (chave)' : r.status === 403 ? ' (permissão da chave)' : r.status === 429 ? ' (limite ou crédito)' : ''); log('Voz fixa (C) recusada (' + r.status + '): ' + body); if (r.status === 400 && t.voice !== 'nova') { t.voice = 'nova'; continue; } return null; }
+        if (!r.ok) { const body = (await r.text()).slice(0, 160); t.lastErr = 'erro ' + r.status + (r.status === 401 ? ' (chave)' : r.status === 403 ? ' (permissão da chave)' : r.status === 429 ? ' (limite ou crédito)' : ''); log('Voz fixa (C) recusada (' + r.status + '): ' + body); if (r.status === 400 && t.voice !== 'nova') { t.voice = 'nova'; continue; } break; }
         ttsCost += stable ? text.length * 15e-6 : text.length * 0.6e-6 + (text.split(/\s+/).length / 2.5) * 50 * 12e-6;
-        return await t.ac.decodeAudioData(await r.arrayBuffer());
-      } catch (e) { t.lastErr = e.message; log('Voz fixa (C): ' + e.message); }
+        item.ok = true;
+        if (r.body && r.body.getReader) {
+          const rd = r.body.getReader(); let rest = null;
+          for (;;) {
+            const { value, done } = await rd.read(); if (done) break;
+            let bytes = value; if (rest) { const m = new Uint8Array(rest.length + bytes.length); m.set(rest); m.set(bytes, rest.length); bytes = m; }
+            const even = bytes.length & ~1; rest = even < bytes.length ? bytes.slice(even) : null;
+            if (even) { item.chunks.push(toFloat(bytes.subarray(0, even))); nudge(); }
+          }
+        } else { const all = new Uint8Array(await r.arrayBuffer()); item.chunks.push(toFloat(all.subarray(0, all.length & ~1))); }
+        break;
+      } catch (e) { t.lastErr = e.message; log('Voz fixa (C): ' + e.message); if (item.ok) break; }
     }
-    return null;
+    item.done = true; nudge();
   })();
   t.chain = t.chain.then(async () => {
-    const buf = await audioP; t.inflight--; if (tts !== t) return;
-    if (!buf) { ttsFailed(t); return; } t.fails = 0;
-    const src = t.ac.createBufferSource(); src.buffer = buf;
-    src.connect(t.dest);
-    const at = Math.max(t.ac.currentTime + 0.05, t.next);
-    src.start(at); t.next = at + buf.duration;
+    // Junta ~0,25 s antes de começar (evita picotar) e depois toca cada pedaço logo que chega, sempre em ordem.
+    const RATE = 24000; let started = false, pend = [];
+    for (;;) {
+      if (tts !== t) return;
+      while (item.chunks.length) pend.push(item.chunks.shift());
+      const have = pend.reduce((a, c) => a + c.length, 0);
+      if (have && (started || have >= RATE * 0.25 || item.done)) {
+        const all = new Float32Array(have); let o = 0; for (const c of pend) { all.set(c, o); o += c.length; } pend = [];
+        const buf = t.ac.createBuffer(1, all.length, RATE); buf.copyToChannel(all, 0);
+        const src = t.ac.createBufferSource(); src.buffer = buf; src.connect(t.dest);
+        const at = Math.max(t.ac.currentTime + 0.03, t.next); src.start(at); t.next = at + buf.duration; started = true;
+      }
+      if (item.done && !item.chunks.length) break;
+      await new Promise(res => { item.wake = res; });
+    }
+    t.inflight--;
+    if (!started) { ttsFailed(t); return; } t.fails = 0;
   });
 }
 
