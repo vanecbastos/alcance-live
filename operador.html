@@ -94,6 +94,8 @@ details summary{cursor:pointer;color:var(--muted);font-size:13px}
         <label><input type="radio" name="engine" value="B"> <span><b>Voz fixa</b> (Motor B): sempre a mesma voz, segue o glossário da igreja. Custo maior, cerca de US$ 5 a 8 por hora (estimativa).</span></label>
         <label><input type="radio" name="engine" value="A"> <span><b>Voz automática</b> (Motor A): imita a voz de quem fala. Cerca de US$ 3 por hora.</span></label>
         <label><input type="radio" name="engine" value="C" checked> <span><b>Automática + voz fixa</b> (Motor C): tradução do Motor A lida sempre pela mesma voz. Cerca de US$ 4 por hora. <b>Recomendado.</b></span></label>
+        <label><input type="radio" name="engine" value="D"> <span><b>Texto em português + voz fixa</b> (Motor D, em teste): traduz o texto já escrito em português e lê com a mesma voz. Cerca de US$ 4 por hora.</span></label>
+        <p class="note" id="dNote" hidden></p>
       </div>
       <div id="ttsRow" hidden>
         <label for="ttsVoice">Voz (Motor C)</label>
@@ -264,9 +266,10 @@ $('testMic').onclick = async () => {
 $('micSel').onchange = () => store.set('mic', $('micSel').value);
 if (store.get('src') === 'mic') { document.querySelector('input[name=src][value=mic]').checked = true; }
 syncSrc(); if (srcMode() === 'mic') listMics(false);
-function engineLabel(m){ return m === 'A' ? 'Voz automática' : m === 'B' ? 'Voz fixa (Motor B)' : 'Automática + voz fixa'; }
-function syncEngine(){ $('voiceRow').hidden = engineMode() !== 'B'; $('ttsRow').hidden = engineMode() !== 'C'; store.set('engine', engineMode()); }
-{ const eg = store.get('engine'); if (eg === 'A' || eg === 'B' || eg === 'C') document.querySelector('input[name=engine][value=' + eg + ']').checked = true; }
+function engineLabel(m){ return m === 'A' ? 'Voz automática' : m === 'B' ? 'Voz fixa (Motor B)' : m === 'D' ? 'Texto em português + voz fixa' : 'Automática + voz fixa'; }
+function usesTts(m){ return m === 'C' || m === 'D'; }
+function syncEngine(){ $('voiceRow').hidden = engineMode() !== 'B'; $('ttsRow').hidden = !usesTts(engineMode()); $('dNote').hidden = engineMode() !== 'D' || !$('dNote').textContent; store.set('engine', engineMode()); }
+{ const eg = store.get('engine'); if (eg === 'A' || eg === 'B' || eg === 'C' || eg === 'D') document.querySelector('input[name=engine][value=' + eg + ']').checked = true; }
 if (store.get('voice')) $('voiceSel').value = store.get('voice');
 if (store.get('tts')) $('ttsVoice').value = store.get('tts');
 if (store.get('ttsStyle')) $('ttsStyle').value = store.get('ttsStyle');
@@ -445,7 +448,7 @@ async function getClientSecret(apiKey, mode){
 let costB = 0;
 function costNow(secs){
   if (engineMode() === 'A') return secs / 60 * (0.034 + 0.017);
-  if (engineMode() === 'C') return secs / 60 * (0.034 + 0.017) + ttsCost;
+  if (usesTts(engineMode())) return secs / 60 * (0.034 + 0.017) + ttsCost + dCost;
   return costB + secs / 60 * 0.006;
 }
 function addUsage(u){
@@ -460,7 +463,7 @@ function addUsage(u){
 let session = null, renewTimer = null;
 async function openSession(track, key){
   const mode = engineMode();
-  const { secret, url } = await getClientSecret(key, mode === 'C' ? 'A' : mode);
+  const { secret, url } = await getClientSecret(key, usesTts(mode) ? 'A' : mode);
   const s = { mode, pc: new RTCPeerConnection(), dc: null, active: false, pending: false, items: [], ptByItem: {} };
   s.pc.addTrack(track, new MediaStream([track]));
   s.pc.onconnectionstatechange = () => { log('Tradução: ' + s.pc.connectionState); if (s === session && s.pc.connectionState === 'failed') renewSession('queda de conexão'); };
@@ -511,9 +514,11 @@ function handleEvent(s, e){
     if (code === 'item_delete_invalid_item_id' || code === 'input_audio_buffer_commit_empty') return;
     log('ERRO: ' + JSON.stringify(e.error || e)); setStatus('Erro da tradução: ' + ((e.error && e.error.message) || 'ver registro'), true); return;
   }
-  if (s.mode === 'A' || s.mode === 'C') {
-    if (e.type === 'session.output_transcript.delta') { addEn(e.delta); if (s.mode === 'C') ttsFeed(e.delta); }
-    else if (e.type === 'session.input_transcript.delta') addPt(e.delta);
+  if (s.mode === 'A' || s.mode === 'C' || s.mode === 'D') {
+    if (s.next && s.next.mode !== s.mode && (e.type === 'session.output_transcript.delta' || e.type === 'session.input_transcript.delta')) return; // troca de motor: a sessão antiga se cala
+    // Motor D ignora o inglês do Motor A: traduz o próprio texto em português.
+    if (e.type === 'session.output_transcript.delta') { if (s.mode !== 'D') { addEn(e.delta); if (s.mode === 'C') ttsFeed(e.delta); } }
+    else if (e.type === 'session.input_transcript.delta') { addPt(e.delta); if (s.mode === 'D' && session === s) dFeed(e.delta); }
     return;
   }
   switch (e.type) {
@@ -710,6 +715,67 @@ async function renderSaved(){
 }
 purgeOld().catch(saveFail).then(renderSaved);
 
+/* ---------- Motor D: traduz o texto em português (já transcrito) com um modelo de texto ---------- */
+let dState = null, dCost = 0;
+const D_MODELS = ['gpt-4.1-mini', 'gpt-4o-mini'];
+function dReset(){ dState = { buf: '', timer: null, chain: Promise.resolve(), ctx: [], lags: [], fails: 0, model: 0 }; return dState; }
+function dFeed(delta){
+  const d = dState || dReset();
+  d.buf = joinRaw(d.buf, delta); clearTimeout(d.timer);
+  let m;
+  while ((m = d.buf.match(/^([\s\S]*?[.!?…]["”’)]?)(\s+|$)/)) && m[1].trim().split(/\s+/).length >= 2) { dSend(m[1]); d.buf = d.buf.slice(m[0].length); if (!m[2]) break; }
+  const words = d.buf.trim().split(/\s+/).filter(Boolean), quick = $('ttsLag').value !== 'natural';
+  if (words.length >= (quick ? 7 : 14) && d.buf.lastIndexOf(',') > 15) { const i = d.buf.lastIndexOf(','); dSend(d.buf.slice(0, i + 1)); d.buf = d.buf.slice(i + 1); }
+  else if (words.length >= (quick ? 12 : 22)) { const j = d.buf.trimEnd().lastIndexOf(' '); if (j > 0) { dSend(d.buf.slice(0, j)); d.buf = d.buf.slice(j); } }
+  d.timer = setTimeout(() => { if (dState === d && d.buf.trim()) { dSend(d.buf); d.buf = ''; } }, quick ? 600 : 900);
+}
+function dGlossary(){
+  const g = glossary || {}; const out = [];
+  if (g.nomes && g.nomes.length) out.push('Names (keep exactly as written): ' + g.nomes.join('; '));
+  if (g.termos) out.push('Preferred terms: ' + Object.entries(g.termos).map(([k, v]) => k + ' = ' + v).join('; '));
+  if (g.regras && g.regras.length) out.push('Rules: ' + g.regras.join(' / '));
+  return out.join('\n');
+}
+async function dTranslate(pt, prev, d){
+  const key = store.get('key');
+  const sys = 'You are a professional simultaneous interpreter at a Brazilian evangelical church service (Alcance Myrtle Beach), translating the preacher from Portuguese into natural spoken American English. Translate ONLY the NEW Portuguese fragment. Output only its English, with no quotes, notes or anything from the context. The fragment may be an incomplete sentence: translate it so it continues naturally from what was already said; never complete, summarize or answer it. Quote the Bible in the style of a recognized English translation.\n' + dGlossary();
+  const ctxText = prev.length ? 'Already said:\n' + prev.map(x => 'PT: ' + x.pt + '\nEN: ' + (x.en || '')).join('\n') + '\n\n' : '';
+  for (let i = d.model; i < D_MODELS.length; i++) {
+    const r = await fetch('https://api.openai.com/v1/chat/completions', { method:'POST', headers:{ Authorization:`Bearer ${key}`, 'Content-Type':'application/json' },
+      body: JSON.stringify({ model: D_MODELS[i], temperature: 0.2, max_tokens: 220, messages: [{ role:'system', content: sys }, { role:'user', content: ctxText + 'NEW fragment (PT): ' + pt }] }) });
+    if (r.ok) {
+      const j = await r.json(); d.model = i;
+      const u = j.usage || {}; dCost += (u.prompt_tokens || 0) * 0.4e-6 + (u.completion_tokens || 0) * 1.6e-6;
+      return ((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || '').trim().replace(/^["“]|["”]$/g, '');
+    }
+    const body = (await r.text()).slice(0, 160);
+    if ((r.status === 404 || r.status === 400) && i + 1 < D_MODELS.length) { log('Motor D: modelo ' + D_MODELS[i] + ' indisponível, tentando ' + D_MODELS[i + 1] + '.'); continue; }
+    throw new Error('erro ' + r.status + (r.status === 401 ? ' (chave)' : r.status === 403 ? ' (permissão da chave: libere Chat completions)' : r.status === 429 ? ' (limite ou crédito)' : '') + ': ' + body);
+  }
+  return null;
+}
+function dSend(pt){
+  pt = pt.trim(); const d = dState; if (!pt || !d) return;
+  const t0 = performance.now(), prev = d.ctx.slice(-3), entry = { pt, en: null };
+  d.ctx.push(entry); if (d.ctx.length > 6) d.ctx.shift();
+  const p = dTranslate(pt, prev, d).catch(e => { log('Motor D: ' + e.message); d.lastErr = e.message; return null; });
+  d.chain = d.chain.then(async () => {
+    const en = await p; if (dState !== d) return;
+    if (!en) { d.fails++; if (d.fails === 3) dFailed(d); return; }
+    d.fails = 0; entry.en = en;
+    addEn(' ' + en); ttsSay(en);
+    d.lags.push((performance.now() - t0) / 1000); if (d.lags.length > 20) d.lags.shift();
+    const avg = d.lags.reduce((a, b) => a + b, 0) / d.lags.length;
+    $('dNote').hidden = engineMode() !== 'D'; $('dNote').textContent = 'Motor D: texto em inglês pronto ' + avg.toFixed(1).replace('.', ',') + ' s depois do português (média), mais ~0,3 s até a voz começar.';
+  });
+}
+function dFailed(d){
+  if (!running || paused || !session || session.mode !== 'D') return;
+  log('Motor D falhou 3 vezes (' + (d.lastErr || '?') + '). Voltando para o Motor C.');
+  document.querySelector('input[name=engine][value=C]').checked = true;
+  renewSession('Motor D falhou').then(() => setStatus('O Motor D não respondeu (' + (d.lastErr || 'sem detalhe') + '). Voltei sozinha para o Motor C para não ficar sem tradução.', true));
+}
+
 /* ---------- Tom do pregador (para a voz "Expressiva guiada") ---------- */
 // Compara a intensidade da voz do pregador nos últimos segundos com a média dele no culto.
 let srcLevels = [];
@@ -822,14 +888,14 @@ function ttsSay(text){
 // Se a voz fixa falhar 3 vezes seguidas, avisa em vermelho e passa para a voz automática (A), para o culto não ficar sem som.
 function ttsFailed(t){
   t.fails++;
-  if (t.fails === 3 && running && !paused && session && session.mode === 'C') {
+  if (t.fails === 3 && running && !paused && session && usesTts(session.mode)) {
     log('Voz fixa (C) falhou 3 vezes (' + (t.lastErr || '?') + '). Trocando para a voz automática (A).');
     document.querySelector('input[name=engine][value=A]').checked = true; $('voiceRow').hidden = true; $('ttsRow').hidden = true;
     renewSession('voz fixa falhou').then(() => setStatus('A voz fixa (C) não respondeu (' + (t.lastErr || 'sem detalhe') + '). Troquei sozinha para a voz automática (A) para não ficar sem som.', true));
   }
 }
 async function swapTo(s){
-  if (s.mode === 'C') {
+  if (usesTts(s.mode)) {
     if (!tts) {
       const st = ttsStart(); translatedStream = st; recFeed(st); try { await tts.ac.resume(); } catch (e) {}
       const t = st.getAudioTracks()[0];
@@ -853,7 +919,8 @@ async function renewSession(why){
     if (old) old.next = s;
     await swapTo(s);
     session = s;
-    if (s.mode !== 'C' && tts) setTimeout(() => { if (session && session.mode !== 'C') ttsStop(); }, 1500);
+    if (!usesTts(s.mode) && tts) setTimeout(() => { if (session && !usesTts(session.mode)) ttsStop(); }, 1500);
+    if (s.mode !== 'D') dState = null;
     if (old && old.mode !== s.mode) setStatus('No ar com "' + engineLabel(s.mode) + '".');
     setTimeout(() => { try { old && old.pc.close(); } catch (e) {} }, 4000);
   } catch (e) { log('Renovação falhou: ' + e.message); setTimeout(() => renewSession('nova tentativa'), 5000); }
@@ -895,7 +962,7 @@ async function start(){
     originalTrack = track; publishOriginal(); startRecording();
     setStatus('Conectando à tradução…');
     translatedEl = new Audio(); translatedEl.autoplay = true; translatedEl.volume = +$('transVol').value;
-    costB = 0; ttsCost = 0; ttsStop();
+    costB = 0; ttsCost = 0; dCost = 0; dState = null; ttsStop();
     session = await openSession(track, key);
     swapTo(session);
     if (ctx.state === 'suspended') await ctx.resume();
@@ -906,7 +973,7 @@ async function start(){
     clearTimeout(renewTimer); renewTimer = setTimeout(() => renewSession('50 minutos'), 50 * 60 * 1000);
     armAutoStop();
     tick = setInterval(() => { const sec = airSeconds(); $('mTime').textContent = Math.floor(sec/60) + ':' + String(Math.floor(sec%60)).padStart(2,'0'); $('mCost').textContent = 'US$ ' + costNow(sec).toFixed(2).replace('.', ','); }, 1000);
-    setStatus('No ar' + (engineMode() === 'B' ? ' (voz fixa)' : engineMode() === 'C' ? ' (automática + voz fixa)' : '') + '. Os celulares que escanearem o QR Code já recebem a tradução.');
+    setStatus('No ar' + (engineMode() === 'B' ? ' (voz fixa)' : engineMode() === 'C' ? ' (automática + voz fixa)' : engineMode() === 'D' ? ' (texto em português + voz fixa)' : '') + '. Os celulares que escanearem o QR Code já recebem a tradução.');
   } catch (e) {
     log(String(e)); setStatus(e.message || String(e), true); cleanup(); $('start').disabled = false;
   }
@@ -966,6 +1033,7 @@ function pauseTranslation(){
   const s = session; session = null;
   try { s && s.pc.close(); } catch (e) {}
   if (tts) { tts.buf = ''; clearTimeout(tts.timer); }
+  if (dState) { dState.buf = ''; clearTimeout(dState.timer); }
   if (rec) for (const m of [rec.en, rec.orig]) if (m && m.state === 'recording') try { m.pause(); } catch (e) {}
   broadcast({ t:'pause' });
   $('pause').textContent = 'Retomar'; $('stateText').textContent = 'Pausada'; $('state').classList.remove('on');

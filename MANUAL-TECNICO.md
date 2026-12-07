@@ -19,6 +19,7 @@ Painel do operador  ── operador.html, aberto no Chrome do computador da igre
         Celulares ── index.html, aberto pelo QR Code (inglês, original ou os dois)
 ```
 
+- **Motor D (em teste):** em vez da tradução direta do áudio, pega o texto em português já transcrito, traduz com um modelo de texto da OpenAI (gpt-4.1-mini, ou gpt-4o-mini se o primeiro não estiver disponível), usando a lista de nomes e termos de `glossario.json`, e lê com a mesma voz fixa. A chave da OpenAI precisa ter permissão para *Chat completions*. Se falhar 3 vezes seguidas, o painel volta sozinho para o Motor C.
 - O painel também **grava** o áudio em inglês, o original e o texto, e guarda tudo no próprio computador por 2 dias.
 - Nada passa por um servidor nosso: o painel fala direto com a OpenAI e com o LiveKit.
 - A sessão de tradução é renovada sozinha a cada 50 minutos (limite da OpenAI é 60).
